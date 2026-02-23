@@ -9,24 +9,41 @@ def scrape_tunisie_annonce(url):
     Scrape a single page of listings.
     """
     try:
-        response = requests.get(url, timeout=10)  # Add timeout to avoid hanging
+        response = requests.get(url, timeout=10)
         if response.status_code != 200:
             print(f"Failed to retrieve page. Status code: {response.status_code}")
             return []
         
         soup = BeautifulSoup(response.content, 'html.parser')
-        listings = soup.find_all('tr')  # Find all table rows (listings)
+        listings = soup.find_all('tr', class_='Tableau1')  # Plus précis
 
         data = []
         for listing in listings:
             cols = listing.find_all('td')
-            if len(cols) == 13:  # Ensure this matches the table structure
-                title = cols[7].find('a').text.strip() if cols[7].find('a') else "N/A"
-                price = cols[9].text.strip() if cols[9].text else "N/A"
-                property_type = cols[5].text.strip() if cols[5].text else "N/A"
+            if len(cols) >= 10 and cols[1].find('a'):  # Vérification plus robuste
+                
+                # Titre
+                title = cols[5].find('a').text.strip() if cols[5].find('a') else "N/A"
+                
+                # Prix avec nettoyage
+                price_raw = cols[7].text.strip() if cols[7].text else "N/A"
+                price = price_raw.replace('\xa0', '').replace(' ', '').replace('DT', '').replace('TND', '').strip()
+                
+                # Type de bien
+                property_type = cols[3].text.strip() if cols[3].text else "N/A"
+                
+                # Localisation
                 location = cols[1].find('a').text.strip() if cols[1].find('a') else "N/A"
-                publication_date = cols[11].text.strip() if cols[11].text else "N/A"
-                link = cols[7].find('a')['href'] if cols[7].find('a') else "N/A"
+                
+                # Date
+                publication_date = cols[9].text.strip() if len(cols) > 9 and cols[9].text else "N/A"
+                
+                # Lien
+                link_tag = cols[5].find('a')
+                if link_tag and link_tag.get('href'):
+                    link = "http://www.tunisie-annonce.com/" + link_tag['href']
+                else:
+                    link = "N/A"
 
                 data.append({
                     'title': title,
@@ -42,7 +59,7 @@ def scrape_tunisie_annonce(url):
         print(f"Error scraping {url}: {e}")
         return []
 
-def scrape_all_pages(base_url):
+def scrape_all_pages(base_url, max_pages=None):
     """
     Scrape all pages dynamically until no more listings are found.
     """
@@ -53,14 +70,17 @@ def scrape_all_pages(base_url):
         print(f"Scraping page {page}...")
         page_data = scrape_tunisie_annonce(url)
         
-        # Stop if no data is returned (empty page)
         if not page_data:
             print(f"No more listings found on page {page}. Stopping.")
+            break
+            
+        if max_pages and page >= max_pages:
+            print(f"Reached maximum pages ({max_pages}). Stopping.")
             break
         
         all_data.extend(page_data)
         page += 1
-        sleep(1)  # Add a delay to avoid overwhelming the server
+        sleep(1)
 
     return all_data
 
@@ -70,15 +90,15 @@ def save_to_postgres(data):
     """
     try:
         conn = psycopg2.connect(
-            dbname="tunisie_annonce",
+            dbname="tunisie_annonce_db",
             user="postgres",
-            password="1",
+            password="admin",
             host="localhost",
             port="5432"
         )
         cursor = conn.cursor()
 
-        # Create table if it doesn't exist (optional, run once)
+        # Create table if it doesn't exist avec UNIQUE sur link
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS annonces (
                 id SERIAL PRIMARY KEY,
@@ -87,16 +107,17 @@ def save_to_postgres(data):
                 property_type TEXT,
                 location TEXT,
                 publication_date TEXT,
-                link TEXT
+                link TEXT UNIQUE,
+                scraped_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-        # Insert data
+        # Insert data avec gestion des doublons
         for item in data:
             cursor.execute("""
                 INSERT INTO annonces (title, price, property_type, location, publication_date, link)
                 VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT DO NOTHING  -- Avoid duplicates if rerunning
+                ON CONFLICT (link) DO NOTHING
             """, (
                 item['title'],
                 item['price'],
@@ -107,23 +128,27 @@ def save_to_postgres(data):
             ))
 
         conn.commit()
-        print("Data saved to PostgreSQL database.")
+        print(f"✅ {len(data)} annonces sauvegardées dans PostgreSQL")
+        
     except Exception as e:
-        print(f"Error saving to PostgreSQL: {e}")
+        print(f"❌ Error saving to PostgreSQL: {e}")
     finally:
-        cursor.close()
-        conn.close()
+        if 'cursor' in locals():
+            cursor.close()
+        if 'conn' in locals():
+            conn.close()
 
 # Base URL
-base_url = "http://www.tunisie-annonce.com/AnnoncesImmobilier.asp?rech_cod_cat=1&rech_cod_rub=&rech_cod_typ=&rech_cod_sou_typ=&rech_cod_pay=TN&rech_cod_reg=&rech_cod_vil=&rech_cod_loc=&rech_prix_min=&rech_prix_max=&rech_surf_min=&rech_surf_max=&rech_age=&rech_photo=&rech_typ_cli=&rech_order_by=31"
+base_url = "http://www.tunisie-annonce.com/AnnoncesImmobilier.asp?rech_cod_rub=101&rech_cod_typ=10102"
 
-# Scrape all pages dynamically
-listings_data = scrape_all_pages(base_url)
-
-# Save to PostgreSQL
-save_to_postgres(listings_data)
-
-# Optional: Save to CSV
-df = pd.DataFrame(listings_data)
-df.to_csv('tunisie_annonce_listings.csv', index=False)
-print("Data saved to tunisie_annonce_listings.csv")
+if __name__ == "__main__":
+    # Scrape all pages dynamically
+    listings_data = scrape_all_pages(base_url)
+    
+    # Save to PostgreSQL
+    save_to_postgres(listings_data)
+    
+    # Save to CSV
+    df = pd.DataFrame(listings_data)
+    df.to_csv('tunisie_annonce.csv', index=False)
+    print(f"✅ Data saved to tunisie_annonce.csv ({len(df)} annonces)")
